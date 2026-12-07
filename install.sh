@@ -14,7 +14,8 @@ python_flags=(-B)
 if (( EUID == 0 )); then
     python_flags+=(-I)
 fi
-exec "$python" "${python_flags[@]}" - "$source_dir" "$@" <<'PY'
+# Leave standard input attached to the terminal for sudo and APT prompts.
+exec "$python" "${python_flags[@]}" /dev/fd/3 "$source_dir" "$@" 3<<'PY'
 import argparse
 import errno
 import os
@@ -112,7 +113,7 @@ def apt_install(apt, packages):
         return
     result = subprocess.run([apt, "install", "--no-install-recommends", "--", *packages])
     if result.returncode:
-        raise SystemExit("Could not install the driver dependencies. Refresh your APT package lists and retry.")
+        raise SystemExit("Driver dependency installation did not complete. Review the APT output above and retry.")
 
 
 def driver_dependencies(headers, release):

@@ -17,6 +17,27 @@ class DriverInstallTest(unittest.TestCase):
         self.installer = {"__name__": "installer_test"}
         exec(compile(SOURCE, str(INSTALLER), "exec"), self.installer)
 
+    def test_apt_can_read_confirmation_from_installer_stdin(self):
+        entry_point = INSTALLER.read_text().replace(
+            "        main()\n", '        apt_install(sys.argv[2], ["dkms"])\n', 1
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            wrapper = Path(directory) / "install.sh"
+            wrapper.write_text(entry_point)
+            apt = Path(directory) / "apt-get"
+            apt.write_text(
+                "#!/bin/sh\n"
+                "printf 'Do you want to continue? [Y/n] ' >&2\n"
+                'read -r answer && [ "$answer" = y ] || exit 1\n'
+                "printf 'Confirmed\\n'\n"
+            )
+            apt.chmod(0o755)
+            result = subprocess.run(
+                ["bash", wrapper, apt], input="y\n", capture_output=True, text=True,
+            )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "Confirmed\n")
+
     def test_only_missing_ubuntu_packages_are_downloaded(self):
         release = "6.8.0-149-generic"
         available = {"make", "cc", "modprobe"}
