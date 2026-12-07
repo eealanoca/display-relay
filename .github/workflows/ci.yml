@@ -1,0 +1,45 @@
+name: Linux x86-64
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - image: ubuntu:24.04
+            headers: linux-headers-generic
+          - image: debian:13
+            headers: linux-headers-amd64
+    container: ${{ matrix.image }}
+    steps:
+      - name: Install distribution build tools and headers
+        env:
+          DEBIAN_FRONTEND: noninteractive
+          HEADERS: ${{ matrix.headers }}
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            build-essential ca-certificates git kmod linux-libc-dev pahole python3 "$HEADERS"
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Test profiles and exact pixel differences
+        run: |
+          test "$(uname -m)" = x86_64
+          python3 -B -m unittest discover -s tests -v
+          cc -O2 -std=gnu17 -Wall -Wextra -Werror tests/test_pixel_delta.c -o /tmp/test-pixel-delta
+          /tmp/test-pixel-delta
+          bash -n install.sh
+      - name: Build against distribution headers
+        run: |
+          kernel=$(find /lib/modules -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | sort -V | tail -n 1)
+          test -n "$kernel"
+          make -C driver KVER="$kernel" KSRC="/lib/modules/$kernel/build"
+          test "$(modinfo -F vermagic driver/ms912x.ko | cut -d ' ' -f 1)" = "$kernel"
+          modinfo -F alias driver/ms912x.ko
