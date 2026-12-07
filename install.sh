@@ -10,9 +10,9 @@ else
         exit 1
     }
 fi
-python_flags=()
+python_flags=(-B)
 if (( EUID == 0 )); then
-    python_flags=(-I)
+    python_flags+=(-I)
 fi
 exec "$python" "${python_flags[@]}" - "$source_dir" "$@" <<'PY'
 import argparse
@@ -96,6 +96,52 @@ def desktop_entry(manager, autostart=False):
     return ("\n".join(lines) + "\n").encode()
 
 
+def distro_apt():
+    from platform import freedesktop_os_release
+
+    try:
+        distro = freedesktop_os_release()
+    except OSError:
+        return
+    if distro.get("ID") in ("debian", "ubuntu"):
+        return shutil.which("apt-get")
+
+
+def apt_install(apt, packages):
+    if not apt:
+        return
+    result = subprocess.run([apt, "install", "--no-install-recommends", "--", *packages])
+    if result.returncode:
+        raise SystemExit("Could not install the driver dependencies. Refresh your APT package lists and retry.")
+
+
+def driver_dependencies(headers, release):
+    apt = distro_apt()
+    if not (headers / "Makefile").is_file():
+        apt_install(apt, [f"linux-headers-{release}"])
+    if not (headers / "Makefile").is_file():
+        raise SystemExit(f"Install the headers for kernel {release}. DKMS looks for them in {headers}.")
+
+    tools = {"dkms": "dkms", "make": "build-essential", "cc": "build-essential", "modprobe": "kmod"}
+    config = headers / "include/config/auto.conf"
+    if config.is_file():
+        config_text = config.read_text()
+        gcc_version = re.search(r"^CONFIG_GCC_VERSION=([1-9][0-9]*)$", config_text, re.MULTILINE)
+        if apt and gcc_version:
+            compiler = f"gcc-{int(gcc_version[1]) // 10000}"
+            if not shutil.which(f"x86_64-linux-gnu-{compiler}"):
+                tools[compiler] = compiler
+        if "CONFIG_DEBUG_INFO_BTF_MODULES=y" in config_text and (headers / "vmlinux").is_file():
+            tools["pahole"] = "pahole"
+
+    missing = [tool for tool in tools if not shutil.which(tool)]
+    if missing:
+        apt_install(apt, list(dict.fromkeys(tools[tool] for tool in missing)))
+    missing = [tool for tool in missing if not shutil.which(tool)]
+    if missing:
+        raise SystemExit("Install the missing driver build dependencies: " + ", ".join(missing) + ".")
+
+
 def install_driver(source, release):
     if sys.platform != "linux" or os.uname().machine != "x86_64":
         raise SystemExit("This driver is built for Linux x86_64.")
@@ -104,25 +150,44 @@ def install_driver(source, release):
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]*", release):
         raise SystemExit(f"Invalid kernel release: {release}")
 
-    tools = {name: shutil.which(name) for name in ("dkms", "make", "cc")}
-    missing = [name for name, command in tools.items() if command is None]
-    if missing:
-        raise SystemExit("Install the missing driver build dependencies: " + ", ".join(missing) + ".")
     headers = Path("/lib/modules") / release / "build"
-    if not (headers / "Makefile").is_file():
-        raise SystemExit(f"Install the headers for kernel {release}. DKMS looks for them in {headers}.")
+    version = re.search(r'^PACKAGE_VERSION="([A-Za-z0-9._+-]+)"$', (source / "dkms.conf").read_text(), re.MULTILINE)
+    if not version:
+        raise SystemExit("Could not read the bundled ms912x version from dkms.conf.")
+    driver_dependencies(headers, release)
 
-    # DKMS copies the source tree during registration. Supply a clean copy
-    # outside the checkout so it cannot pick up manually built files.
-    files = [source / name for name in DRIVER_FILES]
-    files.extend(path for pattern in ("ms912x_*.c", "ms912x*.h") for path in source.glob(pattern))
-    with tempfile.TemporaryDirectory(prefix="ms912x-dkms.", dir="/tmp") as staging:
-        for path in files:
-            shutil.copyfile(path, Path(staging) / path.name)
-        result = subprocess.run([tools["dkms"], "install", staging, "-k", release], check=False)
-    if result.returncode:
-        raise SystemExit(result.returncode)
-    print(f"Installed ms912x with DKMS for {release}. Reboot to load the new module.")
+    dkms = shutil.which("dkms")
+    target = ["-m", "ms912x", "-v", version[1], "-k", release]
+    status = subprocess.run([dkms, "status", *target], stdout=subprocess.PIPE, text=True)
+    if status.returncode:
+        raise SystemExit(status.returncode)
+
+    if not status.stdout.strip():
+        # DKMS copies the registered tree into /usr/src. Supply only source files.
+        files = [source / name for name in DRIVER_FILES]
+        files.extend(path for pattern in ("ms912x_*.c", "ms912x*.h") for path in source.glob(pattern))
+        with tempfile.TemporaryDirectory(prefix="ms912x-dkms.", dir="/tmp") as staging:
+            for path in files:
+                shutil.copyfile(path, Path(staging) / path.name)
+            result = subprocess.run([dkms, "add", staging])
+        if result.returncode:
+            raise SystemExit(result.returncode)
+
+    if not any(line.partition(": ")[2].startswith("installed") for line in status.stdout.splitlines()):
+        result = subprocess.run([dkms, "install", *target])
+        if result.returncode:
+            raise SystemExit(result.returncode)
+    print(f"Installed ms912x with DKMS for {release}.", flush=True)
+
+    if release != os.uname().release:
+        print(f"Boot into {release} to use the module.")
+    elif Path("/sys/module/ms912x").is_dir():
+        print("ms912x is already loaded. Reboot if an earlier build is active.")
+    else:
+        result = subprocess.run([shutil.which("modprobe"), "ms912x"])
+        if result.returncode:
+            raise SystemExit("DKMS installed ms912x, but the kernel could not load it. See the modprobe error above.")
+        print("Loaded ms912x in the running kernel.")
 
 
 def setup_manager(source, uninstall):
@@ -169,12 +234,53 @@ def setup_manager(source, uninstall):
     print(f"Open {APP_NAME} from your desktop's application menu.")
 
 
+def setup_connected_driver(source):
+    if sys.platform != "linux" or os.uname().machine != "x86_64":
+        return
+
+    sys.path.insert(0, str(source / "display_manager"))
+    from backend import connected_adapter_ids
+
+    adapters = connected_adapter_ids()
+    if not adapters or Path("/sys/module/ms912x").is_dir():
+        return
+
+    release = os.uname().release
+    modinfo = shutil.which("modinfo")
+    if modinfo and subprocess.run(
+        [modinfo, "-k", release, "ms912x"], stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL, check=False,
+    ).returncode == 0:
+        return
+
+    print(
+        f"Detected MacroSilicon adapter(s): {', '.join(adapters)}. "
+        f"Installing the bundled ms912x driver for {release}.",
+        flush=True,
+    )
+    if os.geteuid() == 0:
+        install_driver(source / "driver", release)
+        return
+
+    sudo = shutil.which("sudo")
+    if not sudo:
+        raise SystemExit(
+            f"{APP_NAME} was installed. To set up the driver, run ./install.sh --driver as an administrator."
+        )
+    result = subprocess.run([sudo, "--", "/bin/bash", str(source / "install.sh"), "--driver"], check=False)
+    if result.returncode:
+        raise SystemExit(
+            f"{APP_NAME} was installed, but driver setup failed. Retry with sudo ./install.sh --driver."
+        )
+
+
 def main():
     parser = argparse.ArgumentParser(
         prog="install.sh", description=f"Install {APP_NAME} or its Linux driver."
     )
     action = parser.add_mutually_exclusive_group()
     action.add_argument("--driver", action="store_true", help="Build and install the ms912x module with DKMS.")
+    action.add_argument("--app-only", action="store_true", help="Install the app without checking for a USB driver.")
     action.add_argument("--uninstall", action="store_true", help="Remove the app and its launchers.")
     parser.add_argument("--kernel", metavar="RELEASE", help="Select the kernel release for --driver.")
     arguments = parser.parse_args(sys.argv[2:])
@@ -185,6 +291,8 @@ def main():
         install_driver(source / "driver", arguments.kernel or os.uname().release)
     else:
         setup_manager(source / "display_manager", arguments.uninstall)
+        if not arguments.app_only and not arguments.uninstall:
+            setup_connected_driver(source)
 
 
 if __name__ == "__main__":

@@ -19,14 +19,18 @@ Version 1.1.1 was also built and tested on a real `534d:6021` adapter with Ubunt
 
 ## Install the app
 
-The following commands install the desktop dependencies and app on Ubuntu.
+The following commands download Display Relay and its bundled driver, then install the desktop dependencies and app on Ubuntu.
 
 ```bash
+git clone https://github.com/eealanoca/display-relay.git
+cd display-relay
 sudo apt install python3-gi python3-gi-cairo gir1.2-gtk-4.0 x11-xserver-utils
 ./install.sh
 ```
 
 The app installs to `~/Applications/ms912x/manager` and adds a launcher and login entry for your account. Open **Display Relay** from the desktop application menu.
+
+Connect a compatible USB adapter before running the installer. On Linux x86_64, setup detects the adapter and, when the running kernel has no `ms912x` module, asks for administrator access to build, register, and load the bundled driver. On Ubuntu and Debian, this step downloads missing build dependencies through APT. Use `./install.sh --app-only` for a desktop-only installation. If you connect the adapter later, run `./install.sh` again or follow the driver-only steps below.
 
 - **Automatic** selects the monitor's preferred resolution when the driver exposes it, or selects an available mode otherwise.
 - **Manual** lets you choose a resolution and refresh rate. You have 15 seconds to confirm a change before the app restores the previous mode.
@@ -37,14 +41,13 @@ The selected refresh rate in Hz describes the output signal. The effective frame
 
 ## Build and install the driver
 
-The driver is a kernel module and requires administrator access for persistent installation. The following Ubuntu commands install the build tools, DKMS, and headers for the running kernel before registering the driver.
+Use the driver-only setup to build and register the kernel module with administrator access. On Ubuntu and Debian, the installer uses APT to obtain missing tools and kernel headers. On other distributions, install DKMS, a compatible compiler and the relevant kernel headers through your distribution's package manager.
 
 ```bash
-sudo apt install build-essential dkms "linux-headers-$(uname -r)"
 sudo ./install.sh --driver
 ```
 
-The installer builds the source in this checkout and registers it with DKMS for the running kernel. The module will be available on the next boot. To select a different installed kernel, run `sudo ./install.sh --driver --kernel RELEASE` after installing its headers. The Debian 13 headers used in testing also require `pahole` for BTF generation. On Secure Boot systems, follow your distribution's DKMS module signing procedure.
+DKMS uses the driver source in this checkout and maintains the registered module across kernel updates. Setup loads the module for the running kernel. If an earlier build is already loaded, reboot to use the installed build. To target a different installed kernel, run `sudo ./install.sh --driver --kernel RELEASE`. On Secure Boot systems, follow your distribution's DKMS module signing procedure if the kernel rejects the module.
 
 Use these commands to build and inspect a test module from source.
 

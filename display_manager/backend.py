@@ -371,10 +371,16 @@ def _mode_text(mode):
     return f'{mode.width} × {mode.height} · {mode.rate:g} Hz' if mode else 'No active mode'
 
 
+def connected_adapter_ids(usb_path=USB_PATH):
+    if not usb_path.is_dir():
+        return []
+    return sorted({
+        f"{_text(path / 'idVendor')}:{_text(path / 'idProduct')}" for path in usb_path.iterdir()
+    } & ADAPTER_IDS)
+
+
 def diagnostics(displays):
-    usb_ids = sorted({
-        f"{_text(path / 'idVendor')}:{_text(path / 'idProduct')}" for path in USB_PATH.iterdir()
-    } & ADAPTER_IDS) if USB_PATH.is_dir() else []
+    usb_ids = connected_adapter_ids()
     driver = Path('/sys/module/ms912x')
     version = _text(driver / 'version')
     driver_status = 'loaded' if driver.is_dir() else 'not loaded'
