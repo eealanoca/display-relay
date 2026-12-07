@@ -123,7 +123,10 @@ def driver_dependencies(headers, release):
     if not (headers / "Makefile").is_file():
         raise SystemExit(f"Install the headers for kernel {release}. DKMS looks for them in {headers}.")
 
-    tools = {"dkms": "dkms", "make": "build-essential", "cc": "build-essential", "modprobe": "kmod"}
+    tools = {
+        "dkms": "dkms", "make": "build-essential", "cc": "build-essential",
+        "modprobe": "kmod", "modinfo": "kmod",
+    }
     config = headers / "include/config/auto.conf"
     if config.is_file():
         config_text = config.read_text()
@@ -141,6 +144,51 @@ def driver_dependencies(headers, release):
     missing = [tool for tool in missing if not shutil.which(tool)]
     if missing:
         raise SystemExit("Install the missing driver build dependencies: " + ", ".join(missing) + ".")
+
+
+def activate_driver(version):
+    module = Path("/sys/module/ms912x")
+    version_file = module / "version"
+    loaded = module.is_dir()
+    if loaded:
+        try:
+            current_version = version_file.read_text().strip()
+        except OSError:
+            print("Kept the running ms912x module because its version could not be verified.")
+            return
+        if current_version == version:
+            print(f"ms912x {version} is already active.")
+            return
+
+    info = subprocess.run(
+        [shutil.which("modinfo"), "-F", "version", "ms912x"],
+        stdout=subprocess.PIPE, text=True,
+    )
+    if info.returncode or info.stdout.strip() != version:
+        raise SystemExit(f"DKMS installed ms912x {version}, but modinfo could not resolve that version.")
+
+    modprobe = shutil.which("modprobe")
+    if loaded:
+        usb_driver = Path("/sys/bus/usb/drivers/ms912x")
+        try:
+            # Removing a bound USB device can take down an active Xorg session.
+            can_reload = (module / "refcnt").read_text().strip() == "0" and not any(
+                ":" in entry.name and entry.is_symlink() for entry in usb_driver.iterdir()
+            )
+        except OSError:
+            can_reload = False
+        if not can_reload:
+            print(f"Kept ms912x {current_version} active. Retry after the module has no USB devices or users.")
+            return
+
+        result = subprocess.run([modprobe, "-r", "ms912x"])
+        if result.returncode:
+            raise SystemExit("Could not unload the previous ms912x module. See the modprobe output above.")
+
+    result = subprocess.run([modprobe, "ms912x"])
+    if result.returncode or not version_file.is_file() or version_file.read_text().strip() != version:
+        raise SystemExit(f"DKMS installed ms912x {version}, but the kernel did not load that version.")
+    print(f"Loaded ms912x {version} in the running kernel.")
 
 
 def install_driver(source, release):
@@ -182,13 +230,8 @@ def install_driver(source, release):
 
     if release != os.uname().release:
         print(f"Boot into {release} to use the module.")
-    elif Path("/sys/module/ms912x").is_dir():
-        print("ms912x is already loaded. Reboot if an earlier build is active.")
     else:
-        result = subprocess.run([shutil.which("modprobe"), "ms912x"])
-        if result.returncode:
-            raise SystemExit("DKMS installed ms912x, but the kernel could not load it. See the modprobe error above.")
-        print("Loaded ms912x in the running kernel.")
+        activate_driver(version[1])
 
 
 def setup_manager(source, uninstall):

@@ -17,6 +17,7 @@
 #include <linux/moduleparam.h>
 #include <linux/once.h>
 #include <linux/scatterlist.h>
+#include <linux/sizes.h>
 #include <linux/slab.h>
 #include <linux/string.h>
 #include <linux/timer.h>
@@ -46,43 +47,73 @@ static int ms912x_send_request(struct ms912x_usb_request *request)
 	struct usb_device *usbdev = interface_to_usbdev(ms912x->intf);
 	struct usb_sg_request *sgr = &request->sgr;
 	struct sg_table *table = &request->transfer_sgt;
-	struct scatterlist *last;
+	struct scatterlist *next = table->sgl;
+	unsigned int entries = table->orig_nents;
 	size_t remaining = request->transfer_len;
-	unsigned int i, last_length;
-	int ret;
+	size_t limit = remaining;
+	unsigned long deadline = jiffies + msecs_to_jiffies(5000);
 
-	/* Exclude unused capacity from DMA mapping for small damage updates. */
-	if (!remaining)
+	request->transferred = 0;
+	if (!remaining || remaining > request->transfer_capacity)
 		return -EINVAL;
-	for_each_sg(table->sgl, last, table->orig_nents, i) {
-		if (remaining <= last->length)
-			break;
-		remaining -= last->length;
+	if (usbdev->speed == USB_SPEED_HIGH && ms912x->use_bulk_chunks)
+		limit = SZ_64K;
+
+	/*
+	 * Some USB 2 adapters stall on large bulk requests. In recovery mode,
+	 * use page-aligned chunks with one deadline and the original trailer.
+	 */
+	while (remaining) {
+		struct scatterlist *first = next, *last = NULL;
+		size_t length = 0;
+		unsigned int nents = 0, last_size = 0, saved_length;
+		bool expired;
+		int ret;
+
+		while (next && nents < entries && length < remaining) {
+			size_t size = min_t(size_t, next->length, remaining - length);
+
+			if (!size || size > limit - length)
+				break;
+			length += size;
+			last_size = size;
+			last = next;
+			next = sg_next(next);
+			nents++;
+		}
+		if (!last)
+			return -EINVAL;
+		if (time_after_eq(jiffies, deadline))
+			return -ETIMEDOUT;
+
+		/* Map only the bytes used by this chunk. */
+		saved_length = last->length;
+		last->length = last_size;
+		ret = usb_sg_init(sgr, usbdev, ms912x->bulk_pipe, 0, first, nents,
+				  length, GFP_KERNEL);
+		if (ret) {
+			last->length = saved_length;
+			return ret;
+		}
+
+		mod_timer(&request->timer, deadline);
+		usb_sg_wait(sgr);
+		expired = !timer_delete_sync(&request->timer);
+		last->length = saved_length;
+		request->transferred += sgr->bytes;
+
+		if (expired && sgr->status == -ECONNRESET)
+			return -ETIMEDOUT;
+		if (sgr->status < 0)
+			return sgr->status;
+		if (sgr->bytes != length)
+			return -EIO;
+
+		entries -= nents;
+		remaining -= length;
 	}
-	if (i == table->orig_nents)
-		return -EINVAL;
 
-	/* Only the worker owns this table until the request completes. */
-	last_length = last->length;
-	last->length = remaining;
-	ret = usb_sg_init(sgr, usbdev, ms912x->bulk_pipe, 0, table->sgl, i + 1,
-			  request->transfer_len, GFP_KERNEL);
-	if (ret)
-		goto restore_length;
-
-	mod_timer(&request->timer, jiffies + msecs_to_jiffies(5000));
-	usb_sg_wait(sgr);
-
-	if (!timer_delete_sync(&request->timer))
-		ret = -ETIMEDOUT;
-	else if (sgr->status < 0)
-		ret = sgr->status;
-	else if (sgr->bytes != request->transfer_len)
-		ret = -EIO;
-
-restore_length:
-	last->length = last_length;
-	return ret;
+	return 0;
 }
 
 static void ms912x_request_work(struct work_struct *work)
@@ -92,19 +123,51 @@ static void ms912x_request_work(struct work_struct *work)
 	struct ms912x_device *ms912x = request->ms912x;
 	int idx, ret;
 
-	if (!drm_dev_enter(&ms912x->drm, &idx)) {
-		ret = -ENODEV;
+	if (!drm_dev_enter(&ms912x->drm, &idx))
 		goto complete;
+
+	/* A partial frame prepared before a failed upload may omit lost pixels. */
+	if (ms912x->stream_dirty && !request->full_refresh) {
+		atomic_set(&ms912x->needs_full_refresh, 1);
+		goto dev_exit;
 	}
 
 	ret = ms912x_send_request(request);
-	drm_dev_exit(idx);
-complete:
-	if (ret < 0 && ret != -ENODEV) {
+	if (ret == -ETIMEDOUT)
+		ms912x->use_bulk_chunks = true;
+	if ((ret == -ETIMEDOUT || ret == -EPIPE) &&
+	    !ms912x->bulk_recovery_attempted) {
+		struct usb_device *udev = interface_to_usbdev(ms912x->intf);
+		int clear_ret;
+
+		ms912x->bulk_recovery_attempted = true;
+		drm_err_ratelimited(&ms912x->drm,
+				    "bulk transfer interrupted: %d (%zu/%zu bytes), clearing endpoint\n",
+				    ret, request->transferred, request->transfer_len);
+		/* The previous request has drained. Keep the USB interface bound. */
+		clear_ret = usb_clear_halt(udev, ms912x->bulk_pipe);
+		if (clear_ret == -ENODEV || clear_ret == -ESHUTDOWN)
+			ret = clear_ret;
+		else if (clear_ret)
+			drm_err_ratelimited(&ms912x->drm,
+					    "failed to clear bulk endpoint: %d\n", clear_ret);
+		else if (request->full_refresh)
+			ret = ms912x_send_request(request);
+	}
+
+	if (!ret) {
+		ms912x->stream_dirty = false;
+		ms912x->bulk_recovery_attempted = false;
+	} else if (ret != -ENODEV && ret != -ESHUTDOWN) {
+		ms912x->stream_dirty = true;
 		atomic_set(&ms912x->needs_full_refresh, 1);
 		drm_err_ratelimited(&ms912x->drm,
-				    "failed to send framebuffer: %d\n", ret);
+				    "failed to send framebuffer: %d (%zu/%zu bytes)\n",
+				    ret, request->transferred, request->transfer_len);
 	}
+dev_exit:
+	drm_dev_exit(idx);
+complete:
 	complete(&request->done);
 }
 
@@ -169,8 +232,9 @@ int ms912x_init_request(struct ms912x_device *ms912x,
 
 	for (i = 0, ptr = data; i < num_pages; i++, ptr += PAGE_SIZE)
 		pages[i] = vmalloc_to_page(ptr);
-	ret = sg_alloc_table_from_pages(&request->transfer_sgt, pages,
-					num_pages, 0, len, GFP_KERNEL);
+	ret = sg_alloc_table_from_pages_segment(&request->transfer_sgt, pages,
+						num_pages, 0, len, SZ_64K,
+						GFP_KERNEL);
 	kvfree(pages);
 	if (ret)
 		goto err_vfree;
@@ -182,6 +246,7 @@ int ms912x_init_request(struct ms912x_device *ms912x,
 		goto err_sg_free;
 	}
 	request->transfer_buffer = data;
+	request->transfer_capacity = len;
 	request->line_buffer = line_buffer;
 	request->ms912x = ms912x;
 
@@ -294,9 +359,6 @@ static const struct drm_rect empty_damage = {
 	.y1 = INT_MAX,
 };
 
-/* Recheck broad updates periodically after an expensive, dense comparison. */
-#define MS912X_DENSE_BYPASS_FRAMES 4
-
 static bool pixel_diff = true;
 module_param(pixel_diff, bool, 0444);
 MODULE_PARM_DESC(pixel_diff,
@@ -329,7 +391,6 @@ void ms912x_reset_damage(struct ms912x_device *ms912x)
 	ms912x->unscanned_rect = empty_damage;
 	ms912x->cache_width = 0;
 	ms912x->cache_height = 0;
-	ms912x->dense_bypass = 0;
 	atomic_set(&ms912x->needs_full_refresh, 1);
 }
 
@@ -343,27 +404,6 @@ static void ms912x_merge_damage(struct drm_rect *damage,
 	damage->y1 = min(damage->y1, extra->y1);
 	damage->x2 = max(damage->x2, extra->x2);
 	damage->y2 = max(damage->y2, extra->y2);
-}
-
-static bool ms912x_damage_is_broad(const struct drm_rect *damage,
-				   const struct drm_rect *full)
-{
-	return drm_rect_visible(damage) &&
-	       drm_rect_width(damage) * drm_rect_height(damage) >=
-	       drm_rect_width(full) * drm_rect_height(full) / 2;
-}
-
-static bool ms912x_bypass_cache(struct ms912x_device *ms912x,
-			       const struct drm_rect *full)
-{
-	if (!ms912x->dense_bypass || !drm_rect_visible(&ms912x->unscanned_rect))
-		return false;
-	if (!ms912x_damage_is_broad(&ms912x->unscanned_rect, full)) {
-		ms912x->dense_bypass = 0;
-		return false;
-	}
-	ms912x->dense_bypass--;
-	return true;
 }
 
 static void ms912x_capture_pixels(struct ms912x_device *ms912x,
@@ -403,8 +443,6 @@ static void ms912x_capture_pixels(struct ms912x_device *ms912x,
 		ms912x_merge_damage(&changed, &row);
 	}
 	ms912x_merge_damage(&ms912x->pending_rect, &changed);
-	if (ms912x_damage_is_broad(&changed, full))
-		ms912x->dense_bypass = MS912X_DENSE_BYPASS_FRAMES;
 }
 
 static bool ms912x_can_cache(const struct ms912x_device *ms912x,
@@ -472,7 +510,8 @@ void ms912x_fb_send_rect(struct drm_framebuffer *fb,
 	if (atomic_xchg(&ms912x->needs_full_refresh, 0))
 		ms912x->pending_rect = *full;
 
-	cached = ms912x_can_cache(ms912x, fb, full) && !ms912x_bypass_cache(ms912x, full);
+	/* Keep the cache valid when a full repaint is followed by sparse changes. */
+	cached = ms912x_can_cache(ms912x, fb, full);
 	if (cached) {
 		if (drm_gem_fb_begin_cpu_access(fb, DMA_FROM_DEVICE) < 0)
 			goto dev_exit;
@@ -524,6 +563,7 @@ void ms912x_fb_send_rect(struct drm_framebuffer *fb,
 	request->transfer_len = width * 2 * drm_rect_height(&upload) + MS912X_FRAME_OVERHEAD;
 	request->previous_damage = ms912x->update_rect;
 	request->damage = ms912x->pending_rect;
+	request->full_refresh = drm_rect_equals(&request->damage, full);
 	queue_work(ms912x->workqueue, &request->work);
 	ms912x->update_rect = ms912x->pending_rect;
 	ms912x->pending_rect = empty_damage;

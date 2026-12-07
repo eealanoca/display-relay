@@ -47,7 +47,11 @@ Use the driver-only setup to build and register the kernel module with administr
 sudo ./install.sh --driver
 ```
 
-DKMS uses the driver source in this checkout and maintains the registered module across kernel updates. Setup loads the module for the running kernel. If an earlier build is already loaded, reboot to use the installed build. To target a different installed kernel, run `sudo ./install.sh --driver --kernel RELEASE`. On Secure Boot systems, follow your distribution's DKMS module signing procedure if the kernel rejects the module.
+DKMS uses the driver source in this checkout and maintains the registered module across kernel updates. Setup activates the installed version on the running kernel when the previous module has no bound USB devices or active users. If an adapter is driving a display, setup leaves the current module loaded.
+
+Some Xorg versions can crash when a USB display adapter is removed during the graphical session. If the adapter is connected, finish the Xorg session before unplugging it. Run setup with the adapter disconnected and reconnect after setup reports that the new version is loaded.
+
+To target a different installed kernel, run `sudo ./install.sh --driver --kernel RELEASE`. On Secure Boot systems, follow your distribution's DKMS module signing procedure if the kernel rejects the module.
 
 Use these commands to build and inspect a test module from source.
 
@@ -60,7 +64,9 @@ The build also accepts `KVER=RELEASE` and writes `driver/ms912x.ko`. It runs in 
 
 ## USB 2.0 performance
 
-Exact pixel comparison is enabled by default for adapters connected at 480 Mb/s. It uses about 8.8 MiB of host memory per active adapter. The driver limits each DMA mapping to the transfer payload. Starting with 1.1.1, a prepared transfer can begin while the driver compares the next frame. The driver temporarily bypasses comparison when it detects widespread changes. To disable pixel comparison, add `options ms912x pixel_diff=0` to a file in `/etc/modprobe.d/` and reload the module.
+Exact pixel comparison is enabled by default for adapters connected at 480 Mb/s. It uses about 8.8 MiB of host memory per active adapter. The driver limits each DMA mapping to the transfer payload and can start a prepared transfer while it compares the next frame. Version 1.1.2 keeps the comparison cache valid after full-screen repaints and uses compositor damage hints across framebuffer swaps. A small change after a repaint can then return to partial uploads as soon as both adapter buffers are current. To disable pixel comparison, add `options ms912x pixel_diff=0` to a file in `/etc/modprobe.d/` and reload the module.
+
+Version 1.1.3 switches USB 2 frame data to chunks of up to 64 KiB after a timeout, with one five-second deadline per frame. It attempts to clear the bulk endpoint once per series of consecutive timeouts or stalls while keeping the USB interface bound, then resumes with a full update. The kernel log records how many bytes transferred before an error. This recovery path is covered by simulated USB tests and awaits validation on physical adapters.
 
 ```bash
 cc -O2 -std=gnu17 tests/test_pixel_delta.c -o /tmp/test-pixel-delta && /tmp/test-pixel-delta

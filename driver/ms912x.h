@@ -78,7 +78,9 @@ enum ms912x_video_port {
 struct ms912x_usb_request {
 	void *transfer_buffer;
 	struct ms912x_device *ms912x;
+	size_t transfer_capacity;
 	size_t transfer_len;
+	size_t transferred;
 	struct sg_table transfer_sgt;
 	struct usb_sg_request sgr;
 	struct work_struct work;
@@ -87,6 +89,7 @@ struct ms912x_usb_request {
 	__le32 *line_buffer;
 	struct drm_rect damage;
 	struct drm_rect previous_damage;
+	bool full_refresh;
 };
 
 struct ms912x_mode {
@@ -134,7 +137,11 @@ struct ms912x_device {
 	atomic_t needs_full_refresh;
 	__le32 *pixel_cache;
 	unsigned int cache_width, cache_height;
-	unsigned int dense_bypass;
+
+	/* Only the ordered USB worker reads and writes these flags. */
+	bool stream_dirty;
+	bool bulk_recovery_attempted;
+	bool use_bulk_chunks;
 
 	/* Double buffer to allow memcpy and transfer
 	 * to happen in parallel
