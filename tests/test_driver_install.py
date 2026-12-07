@@ -40,7 +40,7 @@ class DriverInstallTest(unittest.TestCase):
 
     def test_only_missing_ubuntu_packages_are_downloaded(self):
         release = "6.8.0-149-generic"
-        available = {"make", "cc", "modprobe"}
+        available = {"make", "cc", "modprobe", "modinfo"}
         downloads = []
 
         with tempfile.TemporaryDirectory() as stage:
@@ -107,3 +107,94 @@ class DriverInstallTest(unittest.TestCase):
 
                 self.assertEqual(actions, expected_actions)
                 self.assertTrue(all(not path.exists() for path in staged_sources))
+
+    def fake_driver_paths(self, loaded_version):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        sandbox = Path(temporary.name)
+
+        def fake_path(value):
+            path = Path(value)
+            if path.is_relative_to("/sys"):
+                return sandbox / path.relative_to("/")
+            return path
+
+        paths = patch.dict(self.installer, Path=fake_path)
+        paths.start()
+        self.addCleanup(paths.stop)
+
+        module = fake_path("/sys/module/ms912x")
+        module.mkdir(parents=True)
+        (module / "version").write_text(loaded_version + "\n")
+        (module / "refcnt").write_text("0\n")
+        usb_driver = fake_path("/sys/bus/usb/drivers/ms912x")
+        usb_driver.mkdir(parents=True)
+        return module, usb_driver
+
+    def test_reload_after_disconnection_and_report_new_version(self):
+        module, _ = self.fake_driver_paths("1.1.1")
+        actions = []
+
+        def fake_run(command, **kwargs):
+            action = [Path(command[0]).name, *command[1:]]
+            actions.append(action)
+            if action[0] == "modprobe":
+                if "-r" in action:
+                    (module / "version").unlink()
+                else:
+                    (module / "version").write_text("1.1.2\n")
+            return subprocess.CompletedProcess(command, 0, "1.1.2\n")
+
+        with (
+            patch("shutil.which", side_effect=lambda name: f"/usr/sbin/{name}"),
+            patch("subprocess.run", side_effect=fake_run),
+            redirect_stdout(StringIO()),
+        ):
+            self.installer["activate_driver"]("1.1.2")
+
+        self.assertEqual(actions, [
+            ["modinfo", "-F", "version", "ms912x"],
+            ["modprobe", "-r", "ms912x"],
+            ["modprobe", "ms912x"],
+        ])
+        self.assertEqual((module / "version").read_text().strip(), "1.1.2")
+
+    def test_leave_module_loaded_when_bound_or_referenced(self):
+        module, usb_driver = self.fake_driver_paths("1.1.1")
+        binding = usb_driver / "3-1:1.3"
+        for bound, references in ((True, 0), (False, 1)):
+            with self.subTest(bound=bound, references=references):
+                (module / "refcnt").write_text(f"{references}\n")
+                if bound:
+                    binding.symlink_to(module)
+                with (
+                    patch("shutil.which", side_effect=lambda name: f"/usr/sbin/{name}"),
+                    patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0, "1.1.2\n")) as run,
+                    redirect_stdout(StringIO()),
+                ):
+                    self.installer["activate_driver"]("1.1.2")
+                self.assertFalse(
+                    any(Path(call.args[0][0]).name == "modprobe" for call in run.call_args_list)
+                )
+                self.assertEqual((module / "version").read_text().strip(), "1.1.1")
+                binding.unlink(missing_ok=True)
+
+    def test_skip_reload_when_the_new_version_is_already_running(self):
+        self.fake_driver_paths("1.1.2")
+        with patch("subprocess.run") as run, redirect_stdout(StringIO()):
+            self.installer["activate_driver"]("1.1.2")
+        run.assert_not_called()
+
+    def test_keep_running_module_when_installed_version_differs(self):
+        module, _ = self.fake_driver_paths("1.1.1")
+        with (
+            patch("shutil.which", side_effect=lambda name: f"/usr/sbin/{name}"),
+            patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0, "1.1.1\n")) as run,
+            self.assertRaisesRegex(SystemExit, "modinfo could not resolve"),
+        ):
+            self.installer["activate_driver"]("1.1.2")
+
+        run.assert_called_once_with(
+            ["/usr/sbin/modinfo", "-F", "version", "ms912x"], stdout=subprocess.PIPE, text=True,
+        )
+        self.assertEqual((module / "version").read_text().strip(), "1.1.1")

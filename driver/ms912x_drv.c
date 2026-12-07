@@ -227,12 +227,9 @@ static int ms912x_plane_atomic_check(struct drm_plane *plane,
 		crtc_state = drm_atomic_get_new_crtc_state(state,
 							   new_plane_state->crtc);
 
-	/*
-	 * A mode set does change how the device interprets the framebuffer
-	 * so ask for a full plane update for the first frame after one.
-	 */
+	/* Damage clips describe changes relative to the previous plane update. */
 	new_plane_state->ignore_damage_clips =
-		old_plane_state->fb != new_plane_state->fb ||
+		!old_plane_state->fb || !old_plane_state->visible ||
 		(crtc_state && drm_atomic_crtc_needs_modeset(crtc_state));
 
 	return drm_atomic_helper_check_plane_state(new_plane_state, crtc_state,
@@ -501,5 +498,5 @@ static struct usb_driver ms912x_driver = {
 };
 module_usb_driver(ms912x_driver);
 MODULE_DESCRIPTION(DRIVER_DESC);
-MODULE_VERSION("1.1.1");
+MODULE_VERSION("1.1.2");
 MODULE_LICENSE("GPL");

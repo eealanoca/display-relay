@@ -294,9 +294,6 @@ static const struct drm_rect empty_damage = {
 	.y1 = INT_MAX,
 };
 
-/* Recheck broad updates periodically after an expensive, dense comparison. */
-#define MS912X_DENSE_BYPASS_FRAMES 4
-
 static bool pixel_diff = true;
 module_param(pixel_diff, bool, 0444);
 MODULE_PARM_DESC(pixel_diff,
@@ -329,7 +326,6 @@ void ms912x_reset_damage(struct ms912x_device *ms912x)
 	ms912x->unscanned_rect = empty_damage;
 	ms912x->cache_width = 0;
 	ms912x->cache_height = 0;
-	ms912x->dense_bypass = 0;
 	atomic_set(&ms912x->needs_full_refresh, 1);
 }
 
@@ -343,27 +339,6 @@ static void ms912x_merge_damage(struct drm_rect *damage,
 	damage->y1 = min(damage->y1, extra->y1);
 	damage->x2 = max(damage->x2, extra->x2);
 	damage->y2 = max(damage->y2, extra->y2);
-}
-
-static bool ms912x_damage_is_broad(const struct drm_rect *damage,
-				   const struct drm_rect *full)
-{
-	return drm_rect_visible(damage) &&
-	       drm_rect_width(damage) * drm_rect_height(damage) >=
-	       drm_rect_width(full) * drm_rect_height(full) / 2;
-}
-
-static bool ms912x_bypass_cache(struct ms912x_device *ms912x,
-			       const struct drm_rect *full)
-{
-	if (!ms912x->dense_bypass || !drm_rect_visible(&ms912x->unscanned_rect))
-		return false;
-	if (!ms912x_damage_is_broad(&ms912x->unscanned_rect, full)) {
-		ms912x->dense_bypass = 0;
-		return false;
-	}
-	ms912x->dense_bypass--;
-	return true;
 }
 
 static void ms912x_capture_pixels(struct ms912x_device *ms912x,
@@ -403,8 +378,6 @@ static void ms912x_capture_pixels(struct ms912x_device *ms912x,
 		ms912x_merge_damage(&changed, &row);
 	}
 	ms912x_merge_damage(&ms912x->pending_rect, &changed);
-	if (ms912x_damage_is_broad(&changed, full))
-		ms912x->dense_bypass = MS912X_DENSE_BYPASS_FRAMES;
 }
 
 static bool ms912x_can_cache(const struct ms912x_device *ms912x,
@@ -472,7 +445,8 @@ void ms912x_fb_send_rect(struct drm_framebuffer *fb,
 	if (atomic_xchg(&ms912x->needs_full_refresh, 0))
 		ms912x->pending_rect = *full;
 
-	cached = ms912x_can_cache(ms912x, fb, full) && !ms912x_bypass_cache(ms912x, full);
+	/* Keep the cache valid when a full repaint is followed by sparse changes. */
+	cached = ms912x_can_cache(ms912x, fb, full);
 	if (cached) {
 		if (drm_gem_fb_begin_cpu_access(fb, DMA_FROM_DEVICE) < 0)
 			goto dev_exit;

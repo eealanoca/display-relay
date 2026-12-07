@@ -134,7 +134,6 @@ struct ms912x_device {
 	atomic_t needs_full_refresh;
 	__le32 *pixel_cache;
 	unsigned int cache_width, cache_height;
-	unsigned int dense_bypass;
 
 	/* Double buffer to allow memcpy and transfer
 	 * to happen in parallel
