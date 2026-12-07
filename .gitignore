@@ -1,0 +1,16 @@
+# Original Windows installer, compiled kernel modules, and Kbuild outputs.
+*.[eE][xX][eE]
+*.o
+*.ko
+*.ko.*
+*.mod
+*.mod.c
+*.cmd
+.tmp_versions/
+Module.symvers
+modules.order
+
+# Python bytecode and local development environments.
+__pycache__/
+*.py[cod]
+.venv/
